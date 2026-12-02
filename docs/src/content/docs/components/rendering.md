@@ -89,6 +89,8 @@ if state.needs_redraw {
 
 **Set `needs_redraw = true` whenever anything visible changes.** No busy loop.
 
+On TTY, cursor-only frames leave an opening for client frames, then draw ahead of the next refresh using the kernel's page-flip timestamp. Window drags and active snip selections redraw as scene changes. Both backends deliver pointer events before drawing and round the cursor's position only after scaling it to physical pixels.
+
 ## Damage Tracking (Optimization)
 
 ```rust

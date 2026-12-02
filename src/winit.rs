@@ -82,6 +82,8 @@ pub fn run(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> Res
 
         state.needs_redraw |= std::mem::take(&mut state.cursor_moved);
         if state.needs_redraw {
+            // The host's swap can block on vsync. Deliver input before waiting for it.
+            state.dh.flush_clients()?;
             state.needs_redraw = false;
             if tracked != (backend.window_size(), state.output_scale) {
                 tracked = (backend.window_size(), state.output_scale);

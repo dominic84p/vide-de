@@ -822,7 +822,7 @@ impl Settings {
         let mut changed = false;
         section_title(ui, "Cursor & pointer");
         let mut accel = !self.config.mouse_flat;
-        changed |= setting_block(ui, "Enhance pointer precision", "Mouse acceleration. Turn off for games and 1:1 raw aim.", |ui| {
+        changed |= setting_block(ui, "Enhance pointer precision", "Mouse acceleration. Off uses a fixed sensitivity. Nested sessions use the host's mouse settings.", |ui| {
             doze_toggle(ui, &mut accel)
         });
         self.config.mouse_flat = !accel;

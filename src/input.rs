@@ -969,7 +969,8 @@ impl State {
         self.cursor_moved = true;
 
         // Snipping: the screen is ours until a region is picked.
-        if self.snip.is_some() {
+        if let Some(snip) = &self.snip {
+            self.needs_redraw |= snip.start.is_some();
             let ptr = self.pointer.clone();
             ptr.motion(self, None, &MotionEvent { location: pos, serial: SERIAL_COUNTER.next_serial(), time });
             ptr.frame(self);
@@ -988,6 +989,7 @@ impl State {
             let area = self.work_area_on(self.monitor_at(pos));
             self.wm.update_grab(pos, 0, area);
             if let Some(crate::wm::Grab::Move { surface, .. }) = &self.wm.grab {
+                self.needs_redraw = true;
                 let s = surface.clone();
                 self.shake_track(&s, pos);
             }
@@ -1188,6 +1190,7 @@ impl State {
                 };
                 self.wm.end_grab(area);
                 self.shake_reset();
+                self.needs_redraw = true;
                 if let Some((s, zone)) = dropped {
                     self.snap_assist_offer(&s, zone, area);
                 }

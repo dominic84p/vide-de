@@ -7,7 +7,7 @@
 use std::{
     cell::RefCell,
     rc::Rc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use smithay::{
@@ -20,7 +20,7 @@ use smithay::{
             compositor::FrameFlags,
             exporter::gbm::GbmFramebufferExporter,
             output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements},
-            DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, NodeType,
+            DrmDevice, DrmDeviceFd, DrmEvent, DrmEventTime, DrmNode, NodeType,
         },
         egl::{EGLContext, EGLDisplay},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
@@ -35,7 +35,7 @@ use smithay::{
         input::Libinput,
         rustix::fs::OFlags,
     },
-    utils::DeviceFd,
+    utils::{Clock, DeviceFd, Monotonic},
 };
 
 use smithay::{
@@ -65,14 +65,17 @@ fn pick_mode(modes: &[DrmMode], wanted: Option<(u16, u16, i32)>) -> DrmMode {
         .unwrap_or(modes[0])
 }
 
-/// Acceleration profile and speed from our settings. KDE normally does this; without
-/// it libinput's default adaptive curve makes high-DPI mice fly off.
+/// Apply pointer settings on hotplug and when settings.conf changes.
 fn apply_mouse(d: &mut InputDevice, c: &vide_config::Config) {
     if d.config_accel_is_available() {
         let profile = if c.mouse_flat { AccelProfile::Flat } else { AccelProfile::Adaptive };
-        let _ = d.config_accel_set_profile(profile);
-        let _ = d.config_accel_set_speed(c.mouse_speed);
-        tracing::info!("mouse: {} -> {:?} speed {:.2}", d.name(), profile, c.mouse_speed);
+        if let Err(err) = d.config_accel_set_profile(profile) {
+            tracing::warn!("mouse: {} ({}): couldn't set {profile:?} profile: {err:?}", d.name(), d.sysname());
+        }
+        if let Err(err) = d.config_accel_set_speed(c.mouse_speed) {
+            tracing::warn!("mouse: {} ({}): couldn't set speed {}: {err:?}", d.name(), d.sysname(), c.mouse_speed);
+        }
+        tracing::info!("mouse: {} ({}): {:?} speed {:.2}", d.name(), d.sysname(), d.config_accel_profile(), d.config_accel_speed());
     }
     if d.config_tap_finger_count() > 0 {
         let _ = d.config_tap_set_enabled(c.tap_to_click);
@@ -105,24 +108,26 @@ struct Screen {
     frame_pending: bool,
     /// Something changed since its last frame.
     dirty: bool,
-    /// Only the cursor moved; draw it at `cursor_deadline`.
+    /// Only the cursor moved; leave room for a client frame before drawing it.
     cursor_dirty: bool,
-    last_vblank: Option<Instant>,
+    last_vblank: Option<Duration>,
 }
 
 impl Screen {
-    /// When to draw a cursor-only frame. Drawing it right after a vblank queues a flip
-    /// that the game's next frame then has to wait behind, a whole refresh late (every
-    /// frame, while the mouse moves). Waiting until just before the next vblank shows the
-    /// cursor on the same refresh and leaves the slot open for the game until then.
-    fn cursor_deadline(&self, now: Instant) -> Instant {
-        let period = Duration::from_secs_f64(1.0 / self.mode.vrefresh().max(1) as f64);
-        match self.last_vblank {
-            // Not flipping every refresh: we don't know the phase, and nothing's waiting.
-            Some(last) if now < last + period => last + period - (period / 2).min(Duration::from_millis(4)),
-            _ => now,
-        }
+    fn cursor_delay(&self, now: Duration) -> Duration {
+        let refresh_millihz = WlMode::from(self.mode).refresh.max(1_000);
+        let period = Duration::from_secs_f64(1_000.0 / f64::from(refresh_millihz));
+        cursor_delay(self.last_vblank, now, period)
     }
+}
+
+fn cursor_delay(last_vblank: Option<Duration>, now: Duration, period: Duration) -> Duration {
+    let Some(since_flip) = last_vblank.and_then(|last| now.checked_sub(last)) else {
+        return Duration::ZERO;
+    };
+    // Leave room for a client frame, but keep enough time to composite and submit a flip.
+    let render_budget = (period / 2).min(Duration::from_millis(4));
+    (period - render_budget).saturating_sub(since_flip)
 }
 
 struct Tty {
@@ -148,6 +153,7 @@ fn apply_display(t: &mut Tty, state: &mut State) {
                     Ok(()) => {
                         tracing::info!("display mode: {}x{}@{}", want.size().0, want.size().1, want.vrefresh());
                         sc.mode = want;
+                        sc.last_vblank = None;
                     }
                     Err(e) => tracing::warn!("couldn't switch to {}x{}@{}: {e:?}", want.size().0, want.size().1, want.vrefresh()),
                 }
@@ -312,7 +318,7 @@ pub fn run(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> Res
 
     // Page flip finished: that monitor may draw its next frame.
     let t = tty.clone();
-    event_loop.handle().insert_source(drm_notifier, move |event, _, state| match event {
+    event_loop.handle().insert_source(drm_notifier, move |event, metadata, state| match event {
         DrmEvent::VBlank(crtc) => {
             let mut t = t.borrow_mut();
             if let Some(sc) = t.screens.iter_mut().find(|s| s.output.crtc() == crtc) {
@@ -320,7 +326,11 @@ pub fn run(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> Res
                     tracing::warn!("frame_submitted: {e:?}");
                 }
                 sc.frame_pending = false;
-                sc.last_vblank = Some(Instant::now());
+                // Dispatch can run late; base the next deadline on when KMS actually flipped.
+                sc.last_vblank = metadata.and_then(|m| match m.time {
+                    DrmEventTime::Monotonic(time) => Some(time),
+                    DrmEventTime::Realtime(_) => None,
+                });
             }
             crate::health::flip_done();
             render::send_frames(state, state.start_time.elapsed().as_millis() as u32);
@@ -350,6 +360,7 @@ pub fn run(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> Res
                 t.active = true;
                 for sc in &mut t.screens {
                     sc.frame_pending = false;
+                    sc.last_vblank = None;
                 }
                 // Monitors may have been swapped while we were away.
                 scan_connectors(&mut t, state);
@@ -358,6 +369,7 @@ pub fn run(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> Res
         }
     })?;
 
+    let clock = Clock::<Monotonic>::new();
     while state.running {
         crate::health::enter(crate::health::Phase::Dispatch);
         // Mid-animation with a monitor free to draw: don't wait for an event. A monitor
@@ -369,9 +381,9 @@ pub fn run(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> Res
         }
         let (ready, cursor_wait) = {
             let t = tty.borrow();
-            let now = Instant::now();
+            let now = clock.now().into();
             let free = || t.screens.iter().filter(|s| !s.frame_pending);
-            let cursor_wait = free().filter(|s| s.cursor_dirty).map(|s| s.cursor_deadline(now).saturating_duration_since(now)).min();
+            let cursor_wait = free().filter(|s| s.cursor_dirty).map(|s| s.cursor_delay(now)).min();
             (t.active && free().next().is_some(), cursor_wait.filter(|_| t.active))
         };
         let wait = if state.needs_redraw && ready { Some(Duration::ZERO) } else { cursor_wait };
@@ -407,16 +419,21 @@ pub fn run(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> Res
             }
         }
         let redraw = std::mem::take(&mut state.needs_redraw);
-        let now = Instant::now();
+        let now = clock.now().into();
         for sc in &mut t.screens {
-            if redraw || (sc.cursor_dirty && !sc.frame_pending && sc.cursor_deadline(now) <= now) {
+            if redraw || (sc.cursor_dirty && !sc.frame_pending && sc.cursor_delay(now).is_zero()) {
                 sc.dirty = true;
                 sc.cursor_dirty = false;
             }
         }
         if t.active {
             let Tty { screens, renderer, .. } = &mut *t;
-            for (i, sc) in screens.iter_mut().enumerate().filter(|(_, s)| s.dirty && !s.frame_pending) {
+            let mut frames = screens.iter_mut().enumerate().filter(|(_, s)| s.dirty && !s.frame_pending).peekable();
+            if frames.peek().is_some() {
+                // Let clients start handling input while we draw and submit this frame.
+                state.dh.flush_clients()?;
+            }
+            for (i, sc) in frames {
                 sc.dirty = false;
                 let Some(view) = state.monitors.iter().find(|m| m.output == sc.wl_output).map(|m| m.geo) else { continue };
                 let elements = render::elements(renderer, state, view);
@@ -447,4 +464,19 @@ pub fn run(event_loop: &mut EventLoop<'static, State>, state: &mut State) -> Res
         state.dh.flush_clients()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_deadline_uses_time_since_the_flip() {
+        let flip = Duration::from_millis(100);
+        let period = Duration::from_micros(16_667);
+        assert_eq!(cursor_delay(Some(flip), flip + Duration::from_millis(6), period), Duration::from_micros(6_667));
+        assert_eq!(cursor_delay(Some(flip), flip + Duration::from_millis(13), period), Duration::ZERO);
+        assert_eq!(cursor_delay(Some(flip), flip + period * 3, period), Duration::ZERO);
+        assert_eq!(cursor_delay(None, flip, period), Duration::ZERO);
+    }
 }

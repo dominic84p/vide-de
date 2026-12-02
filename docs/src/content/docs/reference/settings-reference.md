@@ -37,9 +37,11 @@ Complete reference for `~/.config/vide-de/settings.conf` as defined in `config/s
 
 ## Mouse & Touchpad
 
+These settings apply to devices on the TTY backend. A nested session receives pointer positions from the host desktop and uses the host's speed and acceleration. On the TTY, `mouse:` lines in the compositor log report the active libinput profile and speed for each device, and warn if a setting could not be applied.
+
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `mouse_flat` | bool | `true` (or KDE setting) | Flat mouse profile (no acceleration); `false` = libinput adaptive curve |
+| `mouse_flat` | bool | `true` (or KDE setting) | Flat mouse profile (fixed multiplier set by `mouse_speed`); `false` = libinput adaptive curve. Games can still request unaccelerated relative input with either profile |
 | `mouse_speed` | float | `0.0` (or KDE setting) | Pointer speed from `-1.0` (slowest) to `1.0` (fastest) |
 | `tap_to_click` | bool | `true` | Touchpad tap-to-click |
 | `natural_scroll` | bool | `false` | Reverse (natural) scrolling direction |

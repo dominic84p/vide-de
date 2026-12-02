@@ -55,15 +55,11 @@ const aiLeads = [
   },
 ];
 
-const pokedex = [
-  { id: '001', agent: 'Claude Opus 5.5', trainer: 'Anthropic', caught: '2026-11-11', tone: 'anthropic' },
-  { id: '002', agent: 'Nemotron 3 Ultra', trainer: 'NVIDIA', caught: '2026-11-12', tone: 'nvidia' },
-  { id: '003', agent: 'Gemini 3.8 Flash', trainer: 'Google', caught: '2026-11-12', tone: 'google' },
-  { id: '004', agent: 'Claude Fable 5.2', trainer: 'Anthropic', caught: '2026-11-12', tone: 'anthropic' },
-  { id: '005', agent: 'Gemini 4 Hydrogen (Medium)', trainer: 'Google', caught: '2026-11-12', tone: 'google' },
-  { id: '006', agent: 'Gemini 4 Argon (Medium)', trainer: 'Google', caught: '2026-11-12', tone: 'google' },
-  { id: '007', agent: 'Claude Sonnet 5.5', trainer: 'Anthropic', caught: '2026-11-12', tone: 'anthropic' },
-];
+interface Props {
+  pokedex: { id: string; agent: string; trainer: string; caught: string; tone: string }[];
+}
+
+const { pokedex } = Astro.props;
 ---
 
 <div class="vibe-home-sections">

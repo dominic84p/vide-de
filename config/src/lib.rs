@@ -137,8 +137,8 @@ impl Config {
             let v = v.trim();
             match k.trim() {
                 "hide_kde_apps" => c.hide_kde_apps = v == "true",
-                "mouse_flat" => c.mouse_flat = v == "true",
-                "mouse_speed" => c.mouse_speed = v.parse::<f64>().unwrap_or(c.mouse_speed).clamp(-1.0, 1.0),
+                "mouse_flat" => c.mouse_flat = v.parse().unwrap_or(c.mouse_flat),
+                "mouse_speed" => c.mouse_speed = parse_mouse_speed(v).unwrap_or(c.mouse_speed),
                 "wallpaper" if !v.is_empty() => c.wallpaper = PathBuf::from(v),
                 "direct_scanout" => c.direct_scanout = v == "true",
                 "display_mode" => c.display_mode = v.to_string(),
@@ -369,6 +369,10 @@ pub fn icon_theme_dir() -> PathBuf {
 
 
 
+fn parse_mouse_speed(value: &str) -> Option<f64> {
+    value.parse::<f64>().ok().filter(|speed| speed.is_finite()).map(|speed| speed.clamp(-1.0, 1.0))
+}
+
 /// KDE's mouse settings (kcminputrc): profile 1 = flat, 2 = adaptive; speed -1..1.
 /// Takes the first pointer device listed.
 fn kde_mouse() -> Option<(bool, f64)> {
@@ -379,10 +383,19 @@ fn kde_mouse() -> Option<(bool, f64)> {
         if let Some(v) = line.strip_prefix("PointerAccelerationProfile=") {
             flat.get_or_insert(v.trim() == "1");
         } else if let Some(v) = line.strip_prefix("PointerAcceleration=") {
-            speed = speed.or(v.trim().parse().ok());
+            speed = speed.or_else(|| parse_mouse_speed(v.trim()));
         }
     }
     Some((flat.unwrap_or(true), speed.unwrap_or(0.0)))
+}
+
+#[cfg(test)]
+#[test]
+fn mouse_speed_rejects_non_finite_values() {
+    assert_eq!(parse_mouse_speed("NaN"), None);
+    assert_eq!(parse_mouse_speed("inf"), None);
+    assert_eq!(parse_mouse_speed("-0.33"), Some(-0.33));
+    assert_eq!(parse_mouse_speed("2"), Some(1.0));
 }
 
 #[cfg(test)]

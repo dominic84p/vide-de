@@ -199,6 +199,10 @@ impl View {
     fn px(&self, at: Point<i32, Logical>) -> Point<i32, Physical> {
         (at - self.loc).to_physical_precise_round(self.scale)
     }
+
+    fn cursor_location(&self, at: Point<f64, Logical>, hotspot: Point<i32, Logical>) -> Point<f64, Physical> {
+        (at - self.loc.to_f64() - hotspot.to_f64()).to_physical(self.scale)
+    }
 }
 
 fn image(renderer: &mut GlesRenderer, v: &View, buf: &MemoryRenderBuffer, at: Point<i32, Logical>, kind: Kind) -> Option<Elem> {
@@ -291,8 +295,8 @@ pub fn elements_with(renderer: &mut GlesRenderer, state: &mut State, view: Recta
     // An app being dragged out of Start, just under the cursor.
     let ghost = state.start_drag_ghost().cloned().map(|g| (g, state.pointer_loc.to_i32_round() + Point::from((-16, -42))));
 
-    // Cursor on top of everything.
-    let ptr = state.pointer_loc.to_i32_round();
+    // Rounding before scaling the pointer makes it jump unevenly between physical pixels.
+    let ptr = state.pointer_loc;
     let status = if cursor { state.cursor_status.clone() } else { CursorImageStatus::Hidden };
     match &status {
         CursorImageStatus::Hidden => {}
@@ -300,11 +304,15 @@ pub fn elements_with(renderer: &mut GlesRenderer, state: &mut State, view: Recta
             let hotspot = with_states(surface, |s| {
                 s.data_map.get::<Mutex<CursorImageAttributes>>().map(|a| a.lock().unwrap().hotspot).unwrap_or_default()
             });
-            out.extend(surface_tree(renderer, &v, surface, ptr - hotspot, Kind::Cursor));
+            let at = v.cursor_location(ptr, hotspot).to_i32_round();
+            out.extend(render_elements_from_surface_tree(renderer, surface, at, scale, 1.0, Kind::Cursor).into_iter().map(Elem::Surface));
         }
         CursorImageStatus::Named(icon) => {
             let (buf, hot) = state.cursors.get(*icon);
-            out.extend(image(renderer, &v, buf, ptr - *hot, Kind::Cursor));
+            let at = v.cursor_location(ptr, *hot);
+            if let Ok(element) = MemoryRenderBufferRenderElement::from_buffer(renderer, at, buf, None, None, None, Kind::Cursor) {
+                out.push(Elem::Image(element));
+            }
         }
     }
     if let Some((g, at)) = ghost {
@@ -875,5 +883,17 @@ pub fn send_frames(state: &State, time: u32) {
     }
     if let CursorImageStatus::Surface(s) = &state.cursor_status {
         send(s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_rounds_after_scaling_and_offsetting_its_hotspot() {
+        let view = View { loc: (1280, 0).into(), scale: 1.5 };
+        let at = view.cursor_location((1285.4, 20.4).into(), (1, 2).into());
+        assert_eq!(at.to_i32_round::<i32>(), Point::from((7, 28)));
     }
 }
