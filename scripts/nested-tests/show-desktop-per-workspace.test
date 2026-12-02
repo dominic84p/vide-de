@@ -1,0 +1,17 @@
+# Show Desktop can hide each workspace independently. Restoring one must bring its own window
+# and keyboard focus back without undoing the other workspace's Show Desktop state.
+run exec ./target/release/vide-about
+expect-window vide-about 20
+key alt+d
+key alt+2
+run exec ./target/release/vide-settings
+expect-window Settings 20
+key alt+d
+key alt+1
+key alt+d
+key alt+q
+expect-window-gone vide-about 8
+key alt+2
+key alt+d
+key alt+q
+expect-window-gone Settings 8

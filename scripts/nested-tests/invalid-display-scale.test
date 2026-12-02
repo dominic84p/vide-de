@@ -1,0 +1,10 @@
+# A hand-edited settings file can contain a non-finite float. The live reload must fall
+# back to 100% and keep the compositor usable.
+run sh -c 'file="$XDG_CONFIG_HOME/vide-de/settings.conf"; printf "display_scale=1.5\n" > "$file.tmp" && mv "$file.tmp" "$file"'
+expect-log "display scale: 150%" 10
+run sh -c 'file="$XDG_CONFIG_HOME/vide-de/settings.conf"; printf "display_scale=NaN\n" > "$file.tmp" && mv "$file.tmp" "$file"'
+expect-log "display scale: 100%" 10
+run exec ./target/release/vide-about
+expect-window vide-about 20
+key alt+q
+expect-window-gone vide-about 8

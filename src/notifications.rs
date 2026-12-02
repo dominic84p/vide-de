@@ -838,7 +838,8 @@ impl State {
     pub fn set_toast_hover(&mut self, hit: ToastHit) {
         if self.toasts.hover != hit {
             self.toasts.hover = hit;
-            self.toasts.panel = None;
+            // The paint key includes hover. Keep the displayed buttons clickable until repaint.
+            self.needs_redraw = true;
         }
     }
 
@@ -991,4 +992,3 @@ mod tests {
         assert!(ac.notifications.is_empty());
     }
 }
-

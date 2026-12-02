@@ -1,13 +1,14 @@
 # Regression: when Xwayland dies the compositor must start a new one, or no X11 app can open
 # until the next login. Kills only this test's Xwayland (scoped to the test's session id).
-wait 4
-expect-log "Xwayland ready" 20
-run sh -c 'echo "DISPLAY=$DISPLAY"; xdpyinfo | head -1'
-wait 1
-run sh -c 'pkill -KILL -s "$(ps -o sid= -p $$ | tr -d " ")" -x Xwayland'
+expect-log "Xwayland ready on " 20
+run exec ./target/release/vide-about
+expect-window vide-about 20
+run exec xmessage -title "X11 before restart" "First server"
+expect-window "X11 before restart" 20
+run sh -c 'sid=$(ps -o sid= -p $$ | tr -d " "); server=$(pgrep -s "$sid" -x Xwayland) && kill -KILL "$server"'
 expect-log "Xwayland died" 10
-expect-log "restarting Xwayland" 10
-wait 3
-ipc pointer-pos
-run sh -c 'echo "DISPLAY=$DISPLAY"; xdpyinfo | head -1'
-wait 2
+expect-log "Xwayland ready on " 20 2
+expect-window-gone "X11 before restart" 10
+run exec xmessage -title "X11 after restart" "Replacement server"
+expect-window "X11 after restart" 20
+expect-window vide-about 8

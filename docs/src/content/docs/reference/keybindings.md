@@ -17,7 +17,7 @@ host keeps Super, so it's **Alt** there: read `Super+X` as `Alt+X`.
 | `Super+Down` | Minimize |
 | `Super+Left` / `Super+Right` | Snap to the left / right half |
 | `Super+F` | Toggle fullscreen |
-| `Super+D` | Show desktop: minimize every window here; press again to bring them back |
+| `Super+D` | Show desktop: minimize this workspace's open windows; press again on that workspace to bring them back |
 | Hover the maximize button | Snap layouts: a panel of layouts (halves, thirds, quarters...) drops below it; click a zone to snap the window there |
 | `Super+Shift+P` | Pin a window on top: opens a picker of this desktop's windows; click one (or arrows + `Enter`) to keep it above everything, fullscreen apps included. Pick a pinned one to unpin. `Esc` closes |
 | `Alt+Space` | The focused window's menu (TTY only; nested, Alt is the modifier) |

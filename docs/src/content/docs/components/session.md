@@ -37,7 +37,8 @@ At the next login, if anything was open, a toast asks **Restore previous session
 Firefox after a restart), listing the apps. It stays until you answer:
 
 - **Restore session** opens each app and puts its windows back on the same desktop, at the
-  same place and size, maximized if they were.
+  same place and size, maximized if they were. A saved desktop number outside the supported
+  range is brought back to the nearest available desktop number.
 - **Not now**, closing it in the Action Center, or **Clear all** says no. The saved session
   is kept until you have worked a few seconds in the new one.
 
@@ -50,4 +51,4 @@ per launch (PowerSlop, say) are started again for each window that was open. Win
 with no desktop entry can't be started again, and one-shot tools (Emoji Panic, Snip & Sketchy,
 About) aren't saved.
 
-To test it nested: `scripts/nested-test.sh --session scripts/nested-tests/data/session-restore.conf scripts/nested-tests/session-restore.test`.
+To test it nested: `scripts/nested-test.sh --session scripts/nested-tests/data/session-restore.conf scripts/nested-tests/session-restore.test`. The test clicks Restore before the hover repaint, then checks that the apps reopen and PowerSlop has focus on its restored desktop.

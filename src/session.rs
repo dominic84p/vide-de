@@ -16,6 +16,7 @@ use smithay::{
 use crate::{
     notifications::{NotifEvent, Notification},
     state::State,
+    wm::WORKSPACE_COUNT,
 };
 
 /// The prompt's notification id: far above what the D-Bus server hands out, and never sent to
@@ -63,7 +64,7 @@ fn parse(text: &str) -> Vec<Saved> {
             let n = |i: usize| f.get(i)?.parse::<i32>().ok();
             Some(Saved {
                 app: f.first()?.to_string(),
-                workspace: n(1)?.max(0) as usize,
+                workspace: (n(1)?.max(0) as usize).min(WORKSPACE_COUNT - 1),
                 rect: Rectangle::new((n(2)?, n(3)?).into(), (n(4)?.max(1), n(5)?.max(1)).into()),
                 maximized: n(6)? == 1,
             })
@@ -265,6 +266,18 @@ mod tests {
         ];
         assert_eq!(parse(&format(&list)), list);
         assert!(parse("window=broken\n").is_empty());
+    }
+
+    #[test]
+    fn malformed_session_keeps_other_windows_on_accessible_desktops() {
+        let saved = parse(concat!(
+            "window=powerslop\t2\t20\t40\t800\t600\t0\n",
+            "window=broken\t4\t0\t0\tbad\t600\t0\n",
+            "window=vide-settings\t-1\t0\t30\t600\t400\t0\n",
+            "window=file-exploder\t99\t50\t30\t800\t600\t1\n",
+        ));
+        let placements: Vec<_> = saved.iter().map(|s| (s.app.as_str(), s.workspace)).collect();
+        assert_eq!(placements, [("powerslop", 2), ("vide-settings", 0), ("file-exploder", WORKSPACE_COUNT - 1)]);
     }
 
     #[test]

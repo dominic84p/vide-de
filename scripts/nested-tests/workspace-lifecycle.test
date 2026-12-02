@@ -1,0 +1,15 @@
+# Moving the focused window to another desktop clears focus on the now-empty one. When its
+# destination desktop is opened, closing that window passes focus back to the previous one.
+run exec ./target/release/vide-about
+expect-window vide-about 20
+key alt+2
+run exec ./target/release/vide-settings
+expect-window Settings 20
+key alt+shift+1
+key alt+down
+key alt+1
+key alt+q
+expect-window-gone Settings 8
+expect-window vide-about 8
+key alt+q
+expect-window-gone vide-about 8

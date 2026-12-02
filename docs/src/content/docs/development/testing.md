@@ -17,7 +17,7 @@ For anything that opens the compositor, use `scripts/nested-test.sh`:
 ./scripts/nested-test.sh scripts/nested-tests/health.test
 ```
 
-It automatically handles all safety isolation:
+It isolates the nested session:
 - Creates a private `XDG_RUNTIME_DIR`, `XDG_CONFIG_HOME`, and private D-Bus session (so it never collides with the host tray or remounts `/run/user/$UID/doc`).
 - Stubs the keyring daemon so apps don't pop password prompts.
 - Runs in its own process group (`setsid`) and cleans up only that group on exit.
@@ -29,12 +29,13 @@ Options: `--config FILE` starts with that `settings.conf`, `--session FILE` with
 
 **Test file commands** (used in `scripts/nested-tests/*.test`):
 - `run <cmd>` / `run-host <cmd>` — launch an app inside the nested session (or on the host)
-- `expect-window <title>` — wait for a window with matching title (supports quoted strings)
-- `move <X> <Y>`, `click [left|right|middle]`, `scroll <N>`, `key <combo>`, `type <text>` — inject pointer/keyboard input
+- `expect-window <title>` / `expect-window-gone <title>` — wait for a window to appear or disappear (matches app ID or title; quote multi-word strings)
+- `move <X> <Y>`, `click <X> <Y> [left|right|middle]`, `scroll <N>`, `key <combo>`, `type <text>` — inject pointer/keyboard input
+- `click-now <X> <Y> [left|right|middle]` — move and click in the same dispatch to test behavior before a repaint
 - `shot <name>` — save a screenshot to the run's output directory
 - `windows`, `ipc <cmd>` — query windows or send any `$VIDE_IPC` command (e.g. `popups`, `pointer-state`, `stall`)
 - `stop` / `cont` — `SIGSTOP` / `SIGCONT` a launched client to test freeze detection
-- `expect-log <pattern>` — assert a pattern appears in the compositor log
+- `expect-log <text> [seconds [count]]` — wait for literal text in the compositor log, optionally more than once (for example, after a restart)
 
 ### Manual Nested Test
 
@@ -195,25 +196,28 @@ RUST_LOG=vibe_comp::xwayland=debug,vibe_comp::state=debug dbus-run-session -- ./
 
 ## Regression Testing
 
-Before each PR, run:
+Build and run the compositor and config unit tests:
 
 ```bash
-# 1. Clean build
-cargo clean
-cargo build --release --workspace
-cargo build --release --workspace --features vibe-comp/tty
-
-# 2. Nested test (full)
-XDG_RUNTIME_DIR=/tmp/vt WAYLAND_DISPLAY=wayland-1 \
-dbus-run-session -- env VIBE_STARTUP=konsole VIBE_DEBUG_SHOT=1 \
-timeout 15 ./target/release/vibe-comp --nested 2> /tmp/vibe.log
-
-# 3. Verify screenshot exists and looks correct
-ls -la ~/Pictures/Screenshots/
-
-# 4. Check logs
-grep -E "(error|panic|warn)" /tmp/vibe.log
+cargo build --release --locked --workspace
+cargo build --release --locked --features tty
+cargo test --release --locked --features tty -p vibe-comp -p vide-config
 ```
+
+From a Wayland desktop, run the edge-case tests with a disposable home. The harness isolates config and runtime directories on its own; the disposable home keeps test apps away from personal files and themes. The Xwayland test also needs `xmessage`.
+
+```bash
+test_home=$(mktemp -d)
+(
+  set -e
+  for name in workspace-lifecycle show-desktop-per-workspace invalid-display-scale xwayland-restart; do
+    HOME="$test_home" XDG_DATA_HOME="$test_home/share" XDG_STATE_HOME="$test_home/state" \
+      ./scripts/nested-test.sh -o "target/nested-test/$name" "scripts/nested-tests/$name.test"
+  done
+)
+```
+
+These assert that focus stays on the active workspace, Show Desktop restores windows independently on each desktop, an invalid scale falls back to 100% on live reload, and the replacement Xwayland can map a fresh X11 window. Each run writes `result.txt` and `compositor.log` in its output directory.
 
 ## Performance Testing
 
