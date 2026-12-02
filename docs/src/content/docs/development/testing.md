@@ -31,6 +31,7 @@ Options: `--config FILE` starts with that `settings.conf`, `--session FILE` with
 - `run <cmd>` / `run-host <cmd>` — launch an app inside the nested session (or on the host)
 - `expect-window <title>` / `expect-window-gone <title>` — wait for a window to appear or disappear (matches app ID or title; quote multi-word strings)
 - `move <X> <Y>`, `click <X> <Y> [left|right|middle]`, `scroll <N>`, `key <combo>`, `type <text>` — inject pointer/keyboard input
+- `click-now <X> <Y> [left|right|middle]` — move and click in the same dispatch to test behavior before a repaint
 - `shot <name>` — save a screenshot to the run's output directory
 - `windows`, `ipc <cmd>` — query windows or send any `$VIDE_IPC` command (e.g. `popups`, `pointer-state`, `stall`)
 - `stop` / `cont` — `SIGSTOP` / `SIGCONT` a launched client to test freeze detection

@@ -26,6 +26,7 @@
 #   expect-window TEXT [SECS]    (quote multi-word TEXT) wait until a window's app id or title contains TEXT, else fail
 #   expect-window-gone TEXT [SECS] wait until no window matches TEXT
 #   move X Y | click X Y [left|right|middle] | down | up
+#   click-now X Y [left|right|middle] move and click in one dispatch, before a repaint
 #   scroll N                     N mouse-wheel notches at the pointer, positive down
 #   key NAME[+NAME...]           e.g. key enter, key ctrl+l   (a-z 0-9 esc tab enter space arrows ...)
 #   type TEXT                    lowercase letters, digits, space and . / - , (capitals use shift)
@@ -113,20 +114,24 @@ if not sock:
 wl = sorted(f for f in os.listdir(RT) if f.startswith("wayland-") and not f.endswith(".lock"))[0]
 P(f"compositor up: {wl}")
 
+def control_socket():
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(3)
+    s.connect(sock)
+    return s
+
 def ipc(cmd):
-    s = socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect(sock)
-    s.sendall((cmd + "\n").encode())
     buf = b""
-    try:
-        while True:
-            d = s.recv(65536)
-            if not d: break
-            buf += d
-    except socket.timeout:
-        if cmd.partition(" ")[0] != "stall":
-            raise
-    finally:
-        s.close()
+    with control_socket() as s:
+        s.sendall((cmd + "\n").encode())
+        try:
+            while True:
+                d = s.recv(65536)
+                if not d: break
+                buf += d
+        except socket.timeout:
+            if cmd.partition(" ")[0] != "stall":
+                raise
     return buf.decode(errors="replace")
 
 def xdisplay():
@@ -185,9 +190,22 @@ for n, raw in enumerate(open(os.environ["NT_TEST"]), 1):
             time.sleep(0.4)
     elif cmd == "move":
         ipc(f"pointer-move {rest}")
-    elif cmd == "click":
+    elif cmd in ("click", "click-now"):
         x, y, *b = rest.split()
-        ipc(f"pointer-move {x} {y}"); time.sleep(0.15); ipc(f"pointer-click {b[0] if b else 'left'}")
+        move = f"pointer-move {x} {y}"
+        click = f"pointer-click {b[0] if b else 'left'}"
+        if cmd == "click":
+            ipc(move)
+            time.sleep(0.15)
+            ipc(click)
+        else:
+            # Queue the click while the listener is still reading the move. Both then run
+            # in the same accept loop, before the compositor can repaint between them.
+            with control_socket() as motion, control_socket() as button:
+                button.sendall((click + "\n").encode())
+                motion.sendall((move + "\n").encode())
+                motion.recv(1)
+                button.recv(1)
     elif cmd in ("down", "up"):
         ipc(f"pointer-{cmd}")
     elif cmd == "scroll":
