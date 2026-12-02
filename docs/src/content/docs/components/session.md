@@ -37,7 +37,8 @@ At the next login, if anything was open, a toast asks **Restore previous session
 Firefox after a restart), listing the apps. It stays until you answer:
 
 - **Restore session** opens each app and puts its windows back on the same desktop, at the
-  same place and size, maximized if they were.
+  same place and size, maximized if they were. A saved desktop number outside the supported
+  range is brought back to the nearest available desktop number.
 - **Not now**, closing it in the Action Center, or **Clear all** says no. The saved session
   is kept until you have worked a few seconds in the new one.
 

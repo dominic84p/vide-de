@@ -142,7 +142,7 @@ impl Config {
                 "wallpaper" if !v.is_empty() => c.wallpaper = PathBuf::from(v),
                 "direct_scanout" => c.direct_scanout = v == "true",
                 "display_mode" => c.display_mode = v.to_string(),
-                "display_scale" => c.display_scale = v.parse::<f64>().unwrap_or(1.0).clamp(0.5, 3.0),
+                "display_scale" => c.display_scale = v.parse::<f64>().ok().filter(|scale| scale.is_finite()).unwrap_or(1.0).clamp(0.5, 3.0),
                 "night_light" => c.night_light = v == "true",
                 "night_light_strength" => c.night_light_strength = v.parse::<f64>().unwrap_or(0.5).clamp(0.0, 1.0),
                 "idle_lock_minutes" => c.idle_lock_minutes = v.parse().unwrap_or(0),

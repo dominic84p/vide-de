@@ -78,7 +78,7 @@ use crate::{
     focus::FocusTarget,
     notifications::{ActionCenter, NotifSender},
     ui::{StartHit, StartMenu, TaskbarHit, Taskbar, TitleButton, TASKBAR_H},
-    wm::{Flag, WinKind, Wm},
+    wm::{Flag, WinKind, Wm, WORKSPACE_COUNT},
 };
 use smithay::{
     wayland::xwayland_shell::XWaylandShellState,
@@ -193,8 +193,8 @@ pub struct State {
     /// The taskbar was used over a fullscreen app, so it stays up after the menu or flyout
     /// that brought it closes, until the user goes back to the app (clicks or types in it).
     pub taskbar_peek: bool,
-    /// What Show desktop minimized, on which desktop, to bring back on the next press.
-    pub desktop_shown: Option<(usize, Vec<WlSurface>)>,
+    /// The windows Show Desktop minimized on each workspace.
+    desktop_shown: [Vec<WlSurface>; WORKSPACE_COUNT],
     /// Snap layouts under a maximize button (snaplayout.rs).
     pub snap: crate::snaplayout::SnapState,
     /// The user's own key binds (shortcuts.conf).
@@ -390,7 +390,7 @@ impl State {
             task_slide: Vec::new(),
             task_button_pics: Vec::new(),
             taskbar_peek: false,
-            desktop_shown: None,
+            desktop_shown: Default::default(),
             snap: Default::default(),
             session: Default::default(),
             scroll_acc: 0.0,
@@ -633,23 +633,22 @@ impl State {
     /// what it minimized comes back, as on Windoze.
     pub fn show_desktop(&mut self) {
         let ws = self.wm.current_workspace;
-        if let Some((at, hidden)) = self.desktop_shown.take() {
-            let back: Vec<_> = hidden.into_iter().filter(|s| self.wm.find(s).is_some_and(|w| w.minimized)).collect();
-            if at == ws && !back.is_empty() {
-                // Oldest first, so the one that was on top ends up on top again.
-                for s in back {
-                    self.focus(Some(s), SERIAL_COUNTER.next_serial());
-                }
-                return;
+        let back: Vec<_> = std::mem::take(&mut self.desktop_shown[ws])
+            .into_iter()
+            .filter(|s| self.wm.find(s).is_some_and(|w| w.workspace == ws && w.minimized))
+            .collect();
+        if !back.is_empty() {
+            // Oldest first, so the one that was on top ends up on top again.
+            for s in back {
+                self.focus(Some(s), SERIAL_COUNTER.next_serial());
             }
+            return;
         }
-        let mut hidden = Vec::new();
         for w in self.wm.windows.iter_mut().filter(|w| w.workspace == ws && !w.minimized && w.mapped) {
             w.minimized = true;
             w.vanish = Some(Instant::now());
-            hidden.push(w.surface().clone());
+            self.desktop_shown[ws].push(w.surface().clone());
         }
-        self.desktop_shown = Some((ws, hidden));
         self.focus(None, SERIAL_COUNTER.next_serial());
     }
 

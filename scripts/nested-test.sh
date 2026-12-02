@@ -24,13 +24,14 @@
 #   run-host CMD...              the same, but with your real runtime dir for read-only access
 #                                to audio and systemd (still drawn on the nested screen)
 #   expect-window TEXT [SECS]    (quote multi-word TEXT) wait until a window's app id or title contains TEXT, else fail
+#   expect-window-gone TEXT [SECS] wait until no window matches TEXT
 #   move X Y | click X Y [left|right|middle] | down | up
 #   scroll N                     N mouse-wheel notches at the pointer, positive down
 #   key NAME[+NAME...]           e.g. key enter, key ctrl+l   (a-z 0-9 esc tab enter space arrows ...)
 #   type TEXT                    lowercase letters, digits, space and . / - , (capitals use shift)
 #   shot NAME                    save OUT/NAME.png
 #   stop N | cont N              SIGSTOP / SIGCONT the Nth `run` program (to fake a hang)
-#   expect-log TEXT [SECS]       wait for TEXT in the compositor's log, else fail
+#   expect-log TEXT [SECS [COUNT]] wait for COUNT occurrences of TEXT in the compositor's log (default 1)
 #   windows                      print the window list
 #   ipc COMMAND...               send any control-socket command and print the reply
 set -euo pipefail
@@ -77,7 +78,7 @@ BEFORE="$(doc_mounts)"
 
 RUNNER="$RT/runner.py"
 cat > "$RUNNER" <<'PY'
-import os, socket, subprocess, sys, time
+import os, shlex, socket, subprocess, sys, time
 
 OUT = os.environ["NT_OUT"]; RT = os.environ["NT_RT"]; ROOT = os.environ["NT_ROOT"]
 HOST_RT = os.environ["NT_HOST_RT"]; REALBUS = os.environ.get("NT_REALBUS") == "1"
@@ -122,8 +123,10 @@ def ipc(cmd):
             if not d: break
             buf += d
     except socket.timeout:
-        pass
-    s.close()
+        if cmd.partition(" ")[0] != "stall":
+            raise
+    finally:
+        s.close()
     return buf.decode(errors="replace")
 
 def xdisplay():
@@ -153,6 +156,8 @@ def client_env(host):
 
 kids = []
 for n, raw in enumerate(open(os.environ["NT_TEST"]), 1):
+    if comp.poll() is not None:
+        break
     line = raw.split("#", 1)[0].strip()
     if not line: continue
     cmd, _, rest = line.partition(" ")
@@ -163,15 +168,21 @@ for n, raw in enumerate(open(os.environ["NT_TEST"]), 1):
     elif cmd in ("run", "run-host"):
         kids.append(subprocess.Popen(rest, shell=True, env=client_env(cmd == "run-host"),
                                      stdout=open(os.path.join(OUT, f"client{len(kids)+1}.log"), "w"), stderr=subprocess.STDOUT))
-    elif cmd == "expect-window":
-        import shlex
+    elif cmd in ("expect-window", "expect-window-gone"):
         words = shlex.split(rest)           # quotes allowed: expect-window "select test" 40
-        needle, secs = words[0], (words[1] if len(words) > 1 else "")
-        deadline = time.time() + float(secs or 20)
-        while time.time() < deadline and needle not in ipc("windows"):
+        needle = words[0]
+        present = cmd == "expect-window"
+        deadline = time.monotonic() + (float(words[1]) if len(words) > 1 else 20)
+        while True:
+            windows = ipc("windows")
+            if (needle in windows) == present:
+                break
+            if time.monotonic() >= deadline:
+                action = "appear" if present else "disappear"
+                P(f"FAIL: expected a window matching {needle!r} to {action}; windows:\n{windows}")
+                failed = True
+                break
             time.sleep(0.4)
-        if needle not in ipc("windows"):
-            P(f"FAIL: no window matching {needle!r}"); failed = True
     elif cmd == "move":
         ipc(f"pointer-move {rest}")
     elif cmd == "click":
@@ -199,15 +210,17 @@ for n, raw in enumerate(open(os.environ["NT_TEST"]), 1):
         idx = int(rest) - 1                      # the Nth `run` command, counting from 1
         kids[idx].send_signal(signal.SIGSTOP if cmd == "stop" else signal.SIGCONT)
     elif cmd == "expect-log":
-        import shlex
         words = shlex.split(rest)
-        needle, secs = words[0], (words[1] if len(words) > 1 else "")
-        deadline = time.time() + float(secs or 10)
-        def logged(): return needle in open(os.path.join(OUT, "compositor.log"), errors="replace").read()
-        while time.time() < deadline and not logged():
+        needle = words[0]
+        count = int(words[2]) if len(words) > 2 else 1
+        deadline = time.monotonic() + (float(words[1]) if len(words) > 1 else 10)
+        def logged():
+            with open(os.path.join(OUT, "compositor.log"), errors="replace") as f:
+                return f.read().count(needle) >= count
+        while time.monotonic() < deadline and not logged():
             time.sleep(0.4)
         if not logged():
-            P(f"FAIL: never logged {needle!r}"); failed = True
+            P(f"FAIL: expected {count} occurrence(s) of {needle!r} in compositor.log"); failed = True
     elif cmd == "windows":
         P(ipc("windows"), end="")
     elif cmd == "ipc":
@@ -217,7 +230,11 @@ for n, raw in enumerate(open(os.environ["NT_TEST"]), 1):
 
 for k in kids:
     if k.poll() is not None: P(f"note: a client exited early (code {k.returncode})")
-comp.terminate()
+if comp.poll() is None:
+    comp.terminate()
+else:
+    P(f"FAIL: compositor exited during the test (code {comp.returncode})")
+    failed = True
 sys.exit(1 if failed else 0)
 PY
 
@@ -232,14 +249,14 @@ for _ in $(seq 1 "$TIMEOUT"); do
   sleep 1
 done
 if kill -0 "$RUNPID" 2>/dev/null; then echo "FAIL: timed out after ${TIMEOUT}s"; STATUS=1; fi
-wait "$RUNPID" 2>/dev/null || STATUS=$?
 
-# Only ever our own process group.
+# Clean up before waiting: on timeout the runner may still be stuck.
 PGID="$(cat "$PGID_FILE" 2>/dev/null || true)"
-cat "$OUT/result.txt" 2>/dev/null || true
 if [ -n "$PGID" ]; then
   kill -TERM -- "-$PGID" 2>/dev/null || true; sleep 1; kill -KILL -- "-$PGID" 2>/dev/null || true
 fi
+wait "$RUNPID" 2>/dev/null || STATUS=$?
+cat "$OUT/result.txt" 2>/dev/null || true
 AFTER="$(doc_mounts)"
 if [ "$BEFORE" != "$AFTER" ]; then
   echo "WARNING: the document portal mount changed ($BEFORE -> $AFTER). Repair: systemctl --user restart xdg-document-portal" >&2
