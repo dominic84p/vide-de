@@ -379,6 +379,11 @@ struct GpuSample {
     temp: Option<f32>,
     driver: String,
     bus: String,
+}
+
+#[derive(Clone, Default)]
+struct GpuReading {
+    device: Option<GpuSample>,
     per_pid: HashMap<u32, f32>,
 }
 
@@ -470,7 +475,7 @@ struct Mangler {
     disks: Vec<DiskDev>,
     nets: Vec<NetDev>,
     gpu: Option<GpuDev>,
-    gpu_feed: Arc<Mutex<Option<GpuSample>>>,
+    gpu_feed: Arc<Mutex<GpuReading>>,
     cpu_info: CpuInfo,
     meminfo: HashMap<String, u64>,
     // Other tabs.
@@ -503,10 +508,11 @@ struct CpuInfo {
 
 impl Mangler {
     fn new(settings: Settings) -> Self {
-        let sys = System::new_all().expect("can't read system information from /proc");
+        let mut sys = System::new().expect("can't read system information from /proc");
+        sys.refresh_cpu_all();
         let my_uid = unsafe { libc::getuid() };
         let users = Users::new_with_refreshed_list().map(|u| u.iter().map(|u| (**u.id(), u.name().to_string())).collect()).unwrap_or_default();
-        let gpu_feed = Arc::new(Mutex::new(None));
+        let gpu_feed = Arc::new(Mutex::new(GpuReading::default()));
         gpu_thread(gpu_feed.clone());
         let bios_time = Arc::new(Mutex::new(None));
         {
@@ -583,7 +589,6 @@ impl Mangler {
                 .with_memory()
                 .with_disk_usage()
                 .with_tasks()
-                .with_gpu_usage()
                 .with_user(UpdateKind::OnlyIfNotSet)
                 .with_exe(UpdateKind::OnlyIfNotSet)
                 .with_cmd(UpdateKind::OnlyIfNotSet),
@@ -592,9 +597,8 @@ impl Mangler {
         self.windows = list_windows();
         self.meminfo = meminfo();
 
-        let gpu_sample = self.gpu_feed.lock().unwrap().clone();
+        let GpuReading { device: gpu_sample, per_pid: gpu_pids } = self.gpu_feed.lock().unwrap().clone();
         let ncpu = self.sys.cpus().len().max(1) as f32;
-        let gpu_pids = gpu_sample.as_ref().map(|g| g.per_pid.clone()).unwrap_or_default();
         self.procs = self
             .sys
             .processes()
@@ -621,7 +625,7 @@ impl Mangler {
                     cpu: p.cpu_usage() / ncpu,
                     mem: p.memory(),
                     disk: (d.read_bytes + d.written_bytes) as f64 / dt,
-                    gpu: p.gpu_usage().unwrap_or(0.0).max(gpu_pids.get(&pid).copied().unwrap_or(0.0)),
+                    gpu: gpu_pids.get(&pid).copied().unwrap_or(0.0),
                     threads: p.tasks().map(|t| t.len()).unwrap_or(1),
                     status: p.status(),
                     cpu_ms: p.accumulated_cpu_time(),
@@ -2824,27 +2828,50 @@ fn cpu_list_len(s: &str) -> usize {
         .sum()
 }
 
-/// GPU stats on a thread, since nvidia-smi takes a moment. AMD/Intel cards that
-/// expose gpu_busy_percent are read from sysfs instead.
-fn gpu_thread(out: Arc<Mutex<Option<GpuSample>>>) {
+/// Both nvidia-smi and reading GPU file descriptors across /proc can take seconds.
+fn gpu_thread(out: Arc<Mutex<GpuReading>>) {
     std::thread::spawn(move || {
-        let mut n = 0u64;
+        let mut drm = System::new().ok();
         let mut per_pid = HashMap::new();
-        loop {
-            let s = nvidia().or_else(amdgpu);
-            let Some(mut s) = s else {
-                // No GPU we can read; don't keep spawning nvidia-smi.
+        for n in 0u64.. {
+            let nvidia = nvidia();
+            if nvidia.is_none() && !Path::new("/dev/dri").is_dir() {
                 return;
-            };
-            if n.is_multiple_of(2) {
-                per_pid = nvidia_pmon();
             }
-            s.per_pid = per_pid.clone();
-            *out.lock().unwrap() = Some(s);
-            n += 1;
+            if n.is_multiple_of(2) {
+                let nvidia_pids = nvidia.as_ref().and_then(|_| nvidia_pmon());
+                // A working NVIDIA sampler covers an NVIDIA-only machine. Hybrid systems
+                // still need fdinfo for processes on their other GPU.
+                let sample_drm = nvidia_pids.is_none() || has_non_nvidia_drm_gpu();
+                per_pid = nvidia_pids.unwrap_or_default();
+                if sample_drm && let Some(drm) = drm.as_mut() {
+                    drm.refresh_processes_specifics(
+                        ProcessesToUpdate::All,
+                        true,
+                        ProcessRefreshKind::nothing().without_tasks().with_gpu_usage(),
+                    );
+                    for (pid, process) in drm.processes() {
+                        if let Some(usage) = process.gpu_usage() {
+                            let value = per_pid.entry(pid.as_u32()).or_default();
+                            *value = value.max(usage);
+                        }
+                    }
+                }
+            }
+            let reading = GpuReading { device: nvidia.or_else(amdgpu), per_pid: per_pid.clone() };
+            *out.lock().unwrap() = reading;
             std::thread::sleep(Duration::from_secs(1));
         }
     });
+}
+
+fn has_non_nvidia_drm_gpu() -> bool {
+    let Ok(cards) = std::fs::read_dir("/sys/class/drm") else { return true };
+    cards.flatten().any(|card| {
+        let name = card.file_name();
+        let is_card = name.to_str().and_then(|name| name.strip_prefix("card")).is_some_and(|n| n.parse::<u32>().is_ok());
+        is_card && !std::fs::read_to_string(card.path().join("device/vendor")).is_ok_and(|v| v.trim() == "0x10de")
+    })
 }
 
 fn nvidia() -> Option<GpuSample> {
@@ -2880,20 +2907,37 @@ fn nvidia() -> Option<GpuSample> {
         temp: Some(n(7)),
         driver: f[8].to_string(),
         bus,
-        per_pid: HashMap::new(),
     })
 }
 
-fn nvidia_pmon() -> HashMap<u32, f32> {
-    let Ok(out) = std::process::Command::new("nvidia-smi").args(["pmon", "-c", "1", "-s", "u"]).output() else { return HashMap::new() };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            Some((f.get(1)?.parse().ok()?, f.get(3)?.parse().ok()?))
-        })
-        .collect()
+fn nvidia_pmon() -> Option<HashMap<u32, f32>> {
+    let out = std::process::Command::new("nvidia-smi").args(["pmon", "-c", "1", "-s", "u"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_nvidia_pmon(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_nvidia_pmon(text: &str) -> Option<HashMap<u32, f32>> {
+    let mut rows = text.lines().map(str::split_whitespace).filter_map(|mut fields| {
+        fields.next()?.parse::<u32>().ok()?; // GPU index
+        Some(fields)
+    }).peekable();
+    // An idle GPU reports a row with dashes; unsupported queries report no data rows.
+    rows.peek()?;
+    Some(rows.filter_map(|mut fields| {
+        let pid = fields.next()?.parse().ok()?;
+        let sm_percent = fields.nth(1)?.parse().ok()?;
+        Some((pid, sm_percent))
+    }).collect())
+}
+
+#[cfg(test)]
+#[test]
+fn pmon_distinguishes_idle_from_unsupported() {
+    assert_eq!(parse_nvidia_pmon("# gpu pid type sm\n0 42 G 12\n0 43 G -\n"), Some(HashMap::from([(42, 12.0)])));
+    assert_eq!(parse_nvidia_pmon("# gpu pid type sm\n0 - - -\n"), Some(HashMap::new()));
+    assert_eq!(parse_nvidia_pmon("Not Supported\n"), None);
 }
 
 fn amdgpu() -> Option<GpuSample> {

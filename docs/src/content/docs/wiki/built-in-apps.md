@@ -139,6 +139,7 @@ Process/performance monitor styled like Windoze Task Manager.
 
 - **Processes tab:** Name, PID, CPU%, Memory, Disk, Network, GPU
 - **Performance tab:** CPU, Memory, Disk, Network, GPU graphs
+- **GPU sampling:** Updates in the background. On NVIDIA-only systems with working `nvidia-smi` process monitoring, Task Mangler uses those readings directly. Other GPUs use DRM process counters where available.
 - **Startup tab:** Enabled/disabled startup apps
 - **Users tab:** Session info
 - **Details tab:** Full process list
