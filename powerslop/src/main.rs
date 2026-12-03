@@ -12,9 +12,11 @@
 
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::selection::SelectionType;
+use alacritty_terminal::grid::{Dimensions, Grid};
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::selection::{SelectionRange, SelectionType};
 use alacritty_terminal::term::TermMode;
+use alacritty_terminal::term::cell::{Cell, Flags, LineLength};
 use eframe::egui::{self, Color32, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Vec2, pos2, vec2};
 use egui_term::{
     BackendCommand, BackendSettings, ColorPalette, FontSettings, PtyEvent, TerminalBackend, TerminalFont, TerminalTheme,
@@ -130,6 +132,8 @@ struct App {
     font_size: f32,
     /// Pointer offset into the thumb while dragging it.
     drag: Option<f32>,
+    /// A mouse drag is selecting text (it stays on even when the pointer leaves the view).
+    selecting: bool,
     /// Wheel travel not yet turned into whole lines.
     scroll_acc: f32,
 }
@@ -252,7 +256,7 @@ fn launcher(shell: &str) -> String {
 impl App {
     fn new(ctx: &egui::Context, run: Option<Vec<String>>, _title: String) -> Self {
         let (events_tx, events_rx) = mpsc::channel();
-        let mut app = Self { backend: None, events_rx, error: None, font_size: BASE_FONT_SIZE, drag: None, scroll_acc: 0.0 };
+        let mut app = Self { backend: None, events_rx, error: None, font_size: BASE_FONT_SIZE, drag: None, selecting: false, scroll_acc: 0.0 };
         app.start(ctx, run, events_tx);
         app
     }
@@ -281,34 +285,14 @@ impl App {
         }
     }
 
-    /// Selection text, one line per screen row, trailing blanks trimmed.
-    fn selection(&self) -> String {
-        let Some(b) = &self.backend else { return String::new() };
-        let content = b.last_content();
-        let Some(range) = content.selectable_range else { return String::new() };
-        let mut out = String::new();
-        let mut line = None;
-        for cell in content.grid.display_iter() {
-            if !range.contains(cell.point) {
-                continue;
-            }
-            if line.is_some_and(|l| l != cell.point.line) {
-                let trimmed = out.trim_end_matches(' ').len();
-                out.truncate(trimmed);
-                out.push('\n');
-            }
-            line = Some(cell.point.line);
-            out.push(cell.c);
-        }
-        out.trim_end_matches(' ').to_string()
-    }
-
     fn copy(&mut self, ctx: &egui::Context) -> bool {
-        let text = self.selection();
-        if text.is_empty() {
-            return false;
+        let Some(b) = self.backend.as_mut() else { return false };
+        let content = b.sync();
+        let Some(range) = content.selectable_range else { return false };
+        let text = selection_text(&content.grid, range);
+        if !text.is_empty() {
+            ctx.copy_text(text);
         }
-        ctx.copy_text(text);
         true
     }
 
@@ -322,7 +306,43 @@ impl App {
             // A selection that starts and ends on the same point is empty.
             b.process_command(BackendCommand::SelectStart(SelectionType::Simple, 0.0, 0.0));
         }
+        self.selecting = false;
         true
+    }
+
+    fn clipboard_keys(&mut self, ctx: &egui::Context) {
+        // egui-winit consumes the Ctrl+C/X/V press. The corresponding key release still
+        // carries its modifiers when the whole shortcut arrives in one frame.
+        let (events, shift) = ctx.input_mut(|i| {
+            let events = i.events.clone();
+            i.events.retain(|e| !matches!(e, egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_)));
+            (events, i.modifiers.shift)
+        });
+        for (index, event) in events.iter().enumerate() {
+            let shift_for = |shortcut| {
+                events[index + 1..].iter().find_map(|event| match event {
+                    egui::Event::Key { key, pressed: false, modifiers, .. } if *key == shortcut => Some(modifiers.shift),
+                    _ => None,
+                }).unwrap_or(shift)
+            };
+            match event {
+                egui::Event::Copy if shift_for(Key::C) => { self.copy(ctx); }
+                egui::Event::Copy => {
+                    if !self.quick_copy(ctx) {
+                        self.write(vec![0x03]);
+                    }
+                }
+                egui::Event::Cut if !shift_for(Key::X) => self.write(vec![0x18]),
+                egui::Event::Paste(text) => self.write(text.as_bytes().to_vec()),
+                _ => {}
+            }
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Insert)) {
+            self.copy(ctx);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Insert)) {
+            self.paste();
+        }
     }
 
     fn paste(&mut self) {
@@ -405,8 +425,86 @@ impl App {
     }
 }
 
-/// Forward keyboard events to the PTY when PowerSlop has window focus but the
-/// mouse pointer is outside `term_rect` (working around egui_term's `contains_pointer` gate).
+fn selection_text(grid: &Grid<Cell>, range: SelectionRange) -> String {
+    let mut text = String::new();
+    for line in (range.start.line.0..=range.end.line.0).map(Line) {
+        let row = &grid[line];
+        let mut start = if range.is_block || line == range.start.line { range.start.column } else { Column(0) };
+        let end = if range.is_block || line == range.end.line { range.end.column } else { grid.last_column() };
+        if start.0 > 0 && row[start].flags.contains(Flags::WIDE_CHAR_SPACER) {
+            start -= 1;
+        }
+        let end_exclusive = (end + 1).min(row.line_length());
+        for column in (start.0..end_exclusive.0).map(Column) {
+            let cell = &row[column];
+            if !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                text.push(cell.c);
+                text.extend(cell.zerowidth().into_iter().flatten());
+            }
+        }
+        if line != range.end.line && (range.is_block || !row[grid.last_column()].flags.contains(Flags::WRAPLINE)) {
+            text.push('\n');
+        }
+    }
+    text
+}
+
+fn select_with_mouse(ui: &egui::Ui, b: &mut TerminalBackend, rect: Rect, selecting: &mut bool) {
+    let content = b.last_content();
+    let mouse_reporting = content.terminal_mode.intersects(TermMode::MOUSE_MODE);
+    let size = &content.terminal_size;
+    let grid_edge = vec2(
+        size.columns() as f32 * size.cell_width as f32 - 1.0,
+        size.screen_lines() as f32 * size.cell_height as f32 - 1.0,
+    );
+    let local = |pos: Pos2| (pos - rect.min).clamp(Vec2::ZERO, grid_edge);
+
+    // egui_term stops processing events outside the widget. Keep the drag until release,
+    // using the position of each event even if the press and move arrive in one frame.
+    ui.input_mut(|i| {
+        let click_selection = if i.pointer.button_triple_clicked(PointerButton::Primary) {
+            Some(SelectionType::Lines)
+        } else if i.pointer.button_double_clicked(PointerButton::Primary) {
+            Some(SelectionType::Semantic)
+        } else {
+            None
+        };
+        i.events.retain(|event| match *event {
+            egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers }
+                if !modifiers.command_only() && (!mouse_reporting || modifiers.shift) =>
+            {
+                *selecting = rect.contains(pos);
+                if *selecting {
+                    let point = local(pos);
+                    b.process_command(BackendCommand::SelectStart(SelectionType::Simple, point.x, point.y));
+                }
+                false
+            }
+            egui::Event::PointerMoved(pos) if *selecting => {
+                let point = local(pos);
+                b.process_command(BackendCommand::SelectUpdate(point.x, point.y));
+                false
+            }
+            egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } if *selecting => {
+                *selecting = false;
+                let point = local(pos);
+                if let Some(kind) = click_selection.filter(|_| rect.contains(pos)) {
+                    b.process_command(BackendCommand::SelectStart(kind, point.x, point.y));
+                } else {
+                    b.process_command(BackendCommand::SelectUpdate(point.x, point.y));
+                }
+                false
+            }
+            egui::Event::WindowFocused(false) => {
+                *selecting = false;
+                true
+            }
+            _ => true,
+        });
+        *selecting &= i.pointer.primary_down();
+    });
+}
+
 /// An xterm mouse report for a wheel `button` (64 up, 65 down) at a 0-based cell, in the
 /// encoding the app asked for.
 fn wheel_report(mode: TermMode, button: u8, col: usize, line: usize) -> Vec<u8> {
@@ -426,6 +524,8 @@ fn wheel_report(mode: TermMode, button: u8, col: usize, line: usize) -> Vec<u8> 
     out
 }
 
+/// Forward keyboard events to the PTY when PowerSlop has window focus but the
+/// mouse pointer is outside `term_rect` (working around egui_term's `contains_pointer` gate).
 fn forward_unhovered_keys(ctx: &egui::Context, b: &mut TerminalBackend) {
     let (focused, events) = ctx.input(|i| (i.focused, i.events.clone()));
     if !focused {
@@ -504,50 +604,8 @@ impl eframe::App for App {
             }
         }
 
-        // egui-winit turns Ctrl+C / Ctrl+X / Ctrl+V (with or without Shift) into Copy / Cut /
-        // Paste events and drops the key itself, so those keys are rebuilt from the events here.
-        // Taking them out also keeps egui_term from acting on them a second time.
-        let (clipboard_keys, shift) = ctx.input_mut(|i| {
-            let mut keys = Vec::new();
-            i.events.retain(|ev| match ev {
-                egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => {
-                    keys.push(ev.clone());
-                    false
-                }
-                _ => true,
-            });
-            (keys, i.modifiers.shift)
-        });
-        for ev in clipboard_keys {
-            match ev {
-                // Ctrl+Shift+C: copy, like Linux terminals.
-                egui::Event::Copy if shift => {
-                    self.copy(ctx);
-                }
-                // Windoze QuickEdit: Ctrl+C copies when a selection exists, otherwise sends ^C (SIGINT).
-                egui::Event::Copy => {
-                    if !self.quick_copy(ctx) && let Some(b) = self.backend.as_mut() {
-                        b.process_command(BackendCommand::Write(vec![0x03]));
-                    }
-                }
-                // Ctrl+X is the app's (nano's Exit, for one).
-                egui::Event::Cut if !shift => {
-                    if let Some(b) = self.backend.as_mut() {
-                        b.process_command(BackendCommand::Write(vec![0x18]));
-                    }
-                }
-                egui::Event::Paste(_) => self.paste(),
-                _ => {}
-            }
-        }
         let ctrl_shift = |k| ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, k));
         let ctrl = |k| ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, k));
-        if ctrl(Key::Insert) {
-            self.copy(ctx);
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Insert)) {
-            self.paste();
-        }
         if ctrl_shift(Key::N) || ctrl_shift(Key::T) {
             if let Ok(exe) = std::env::current_exe() {
                 let _ = std::process::Command::new(exe).spawn();
@@ -571,6 +629,10 @@ impl eframe::App for App {
             let term_rect = Rect::from_min_max(full.min + vec2(4.0, 4.0), pos2(full.right() - SB_W - 2.0, full.bottom() - 2.0));
             let sb_rect = Rect::from_min_max(pos2(full.right() - SB_W, full.top()), full.max);
 
+            if let Some(b) = self.backend.as_mut() {
+                select_with_mouse(ui, b, term_rect, &mut self.selecting);
+            }
+            self.clipboard_keys(ctx);
             let right_click = ui.input(|i| {
                 i.pointer.button_clicked(PointerButton::Secondary) && i.pointer.interact_pos().is_some_and(|p: Pos2| term_rect.contains(p))
             });
@@ -633,5 +695,35 @@ impl eframe::App for App {
             self.scrollbar(ui, sb_rect);
             ui.allocate_rect(full, Sense::hover());
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::index::Point;
+
+    #[test]
+    fn copy_keeps_scrollback_wraps_and_unicode() {
+        let mut grid = Grid::<Cell>::new(4, 5, 10);
+        for (column, character) in "abcd ".chars().enumerate() {
+            grid[Line(0)][Column(column)].c = character;
+        }
+        grid[Line(0)][Column(4)].flags.insert(Flags::WRAPLINE);
+        grid[Line(1)][Column(0)].c = 'e';
+        grid[Line(1)][Column(0)].push_zerowidth('\u{301}');
+        grid[Line(1)][Column(1)].c = '界';
+        grid[Line(1)][Column(1)].flags.insert(Flags::WIDE_CHAR);
+        grid[Line(1)][Column(2)].flags.insert(Flags::WIDE_CHAR_SPACER);
+        for (column, character) in "ends".chars().enumerate() {
+            grid[Line(3)][Column(column)].c = character;
+        }
+        grid.scroll_up(&(Line(0)..Line(4)), 2);
+
+        let range = SelectionRange::new(Point::new(Line(-2), Column(1)), Point::new(Line(1), Column(2)), false);
+        assert_eq!(selection_text(&grid, range), "bcd e\u{301}界\n\nend");
+
+        let wide_spacer = Point::new(Line(-1), Column(2));
+        assert_eq!(selection_text(&grid, SelectionRange::new(wide_spacer, wide_spacer, false)), "界");
     }
 }

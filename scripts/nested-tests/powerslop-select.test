@@ -1,0 +1,18 @@
+# Release outside PowerSlop, then move back inside. The selection must stop at the
+# release and still copy both lines, even though the pointer is back on the first row.
+run target/release/powerslop -e python3 scripts/nested-tests/pages/wheel-probe.py --plain --multiline
+expect-window "probe ready" 30
+wait 1
+move 95 62
+wait 0.2
+down
+move 190 78
+move 1100 78
+wait 0.2
+up
+move 200 62
+wait 0.2
+click 200 62 right
+wait 0.5
+click 200 62 right
+expect-window "marker^Jmarker-two" 5
