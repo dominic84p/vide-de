@@ -188,6 +188,7 @@ can't be caught.
 | 006 | Gemini 4 Argon (Medium) | Google | 2026-11-12 |
 | 007 | Claude Sonnet 5.5 | Anthropic | 2026-11-12 |
 | 008 | GPT-6.2 Sol | OpenAI | 2026-12-01 |
+| 009 | GPT-6.1 Sol | Xingchi | 2026-12-02 |
 
 ## Contributing
 

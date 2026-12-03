@@ -466,6 +466,7 @@ struct Mangler {
     power_trend: HashMap<u32, f32>,
     net_total: f64,
     disk_total: f32,
+    handles: usize,
     // Performance.
     page: PerfPage,
     logical: bool,
@@ -541,6 +542,7 @@ impl Mangler {
             power_trend: HashMap::new(),
             net_total: 0.0,
             disk_total: 0.0,
+            handles: 0,
             page: PerfPage::Cpu,
             logical: false,
             cpu: Hist::new(),
@@ -593,6 +595,15 @@ impl Mangler {
                 .with_exe(UpdateKind::OnlyIfNotSet)
                 .with_cmd(UpdateKind::OnlyIfNotSet),
         );
+        if self.tab == Tab::Performance && self.page == PerfPage::Cpu {
+            self.handles = self
+                .sys
+                .processes()
+                .values()
+                .filter(|p| p.thread_kind().is_none())
+                .filter_map(|p| p.open_files())
+                .sum();
+        }
         self.networks.refresh(true);
         self.windows = list_windows();
         self.meminfo = meminfo();
@@ -1682,12 +1693,11 @@ impl Mangler {
         let ghz = self.sys.cpus().iter().map(|c| c.frequency()).max().unwrap_or(0) as f32 / 1000.0;
         let procs = self.procs.len();
         let threads: usize = self.procs.values().map(|p| p.threads).sum();
-        let handles: usize = self.sys.processes().values().filter_map(|p| p.open_files()).sum();
         let up = System::uptime().unwrap_or(0);
         let c = &self.cpu_info;
         let stats = vec![
             vec![("Utilization", format!("{:.0}%", self.cpu.last())), ("Speed", format!("{ghz:.2} GHz"))],
-            vec![("Processes", procs.to_string()), ("Threads", threads.to_string()), ("Handles", handles.to_string())],
+            vec![("Processes", procs.to_string()), ("Threads", threads.to_string()), ("Handles", self.handles.to_string())],
             vec![("Up time", format!("{}:{:02}:{:02}:{:02}", up / 86400, up / 3600 % 24, up / 60 % 60, up % 60))],
         ];
         let table = vec![
